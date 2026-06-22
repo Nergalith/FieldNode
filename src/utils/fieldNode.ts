@@ -2,16 +2,27 @@ import {NativeModules, PermissionsAndroid, Platform} from 'react-native';
 
 export type ReportType = 'Person' | 'Vehicle' | 'Activity' | 'Infrastructure' | 'Other';
 
+export type SaluteDetail = {
+  size: string;
+  activity: string;
+  location: string;
+  unit: string;
+  time_observed: string;
+  equipment: string;
+};
+
 export type FieldReport = {
   report_id: string;
   observer: string;
   timestamp: string;
   latitude: number | null;
   longitude: number | null;
+  location_description: string;
   type: ReportType;
   source_reliability: string;
   notes: string;
   photos: string[];
+  salute: SaluteDetail;
 };
 
 export type ExportResult = {
@@ -22,7 +33,7 @@ export type ExportResult = {
   photoCount: number;
 };
 
-export type DraftKind = 'LFI' | 'SALUTE';
+export type DraftKind = 'REPORT' | 'LFI' | 'SALUTE';
 
 export const FieldNode = NativeModules.FieldNodeNative as {
   initialize(): Promise<boolean>;
@@ -32,7 +43,6 @@ export const FieldNode = NativeModules.FieldNodeNative as {
   setPin(pin: string): Promise<boolean>;
   verifyPin(pin: string): Promise<boolean>;
   getNextReportId(): Promise<string>;
-  getNextSaluteReportId(): Promise<string>;
   listReports(): Promise<FieldReport[]>;
   saveReport(report: FieldReport): Promise<FieldReport>;
   deleteReport(reportId: string): Promise<boolean>;
@@ -48,12 +58,23 @@ export const FieldNode = NativeModules.FieldNodeNative as {
   openExportsFolder(): Promise<boolean>;
 };
 
-export function isSaluteReport(report: FieldReport): boolean {
-  return report.report_id.startsWith('SL-') || report.notes.startsWith('=== SALUTE REPORT ===');
+export function emptySaluteDetail(): SaluteDetail {
+  return {
+    size: '',
+    activity: '',
+    location: '',
+    unit: '',
+    time_observed: '',
+    equipment: '',
+  };
 }
 
-export function isFirReport(report: FieldReport): boolean {
-  return !isSaluteReport(report);
+export function hasSaluteDetail(salute: SaluteDetail): boolean {
+  return Object.values(salute).some(value => value.trim().length > 0);
+}
+
+export function isLegacySaluteReport(report: Pick<FieldReport, 'report_id' | 'notes'>): boolean {
+  return report.report_id.startsWith('SL-') || report.notes.startsWith('=== SALUTE REPORT ===');
 }
 
 export async function requestLocationPermission(): Promise<boolean> {

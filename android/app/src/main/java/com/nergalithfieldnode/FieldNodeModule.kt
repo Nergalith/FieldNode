@@ -139,15 +139,6 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
   }
 
   @ReactMethod
-  fun getNextSaluteReportId(promise: Promise) {
-    try {
-      promise.resolve(nextReportId("SL-"))
-    } catch (error: Exception) {
-      promise.reject("NEXT_SALUTE_ID_FAILED", error.message, error)
-    }
-  }
-
-  @ReactMethod
   fun startVoiceInput(promise: Promise) {
     val activity = context.currentActivity
     if (activity == null) {
@@ -218,6 +209,12 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
       val reportId = report.getString("report_id") ?: return promise.reject("INVALID_REPORT", "Missing report ID")
       val latitude = nullableDouble(report, "latitude")
       val longitude = nullableDouble(report, "longitude")
+      val locationDescription =
+          if (report.hasKey("location_description") && !report.isNull("location_description")) {
+            report.getString("location_description") ?: ""
+          } else {
+            ""
+          }
       val sourceReliability =
           if (report.hasKey("source_reliability") && !report.isNull("source_reliability")) {
             report.getString("source_reliability") ?: "F"
@@ -230,9 +227,11 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
         put("timestamp", report.getString("timestamp") ?: "")
         put("latitude", latitude)
         put("longitude", longitude)
+        put("location_description", locationDescription)
         put("type", report.getString("type") ?: "Other")
         put("source_reliability", sourceReliability)
         put("notes", report.getString("notes") ?: "")
+        put("salute_json", saluteJsonFromReport(report))
         put("photos", arrayToJson(report.getArray("photos")))
       }
       val db = dbHelper.writableDatabase
@@ -263,9 +262,11 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
         put("timestamp", isoNow())
         put("latitude", null as Double?)
         put("longitude", null as Double?)
+        put("location_description", "")
         put("type", "Other")
         put("source_reliability", "F")
         put("notes", draftJson)
+        put("salute_json", "{}")
         put("photos", "[]")
       }
       dbHelper.writableDatabase.insertWithOnConflict("reports", null, values, SQLiteDatabase.CONFLICT_REPLACE)
@@ -749,12 +750,15 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
 
   private fun enrichReportForExport(report: JSONObject): JSONObject {
     val copy = JSONObject(report.toString())
-    val format = if (isSaluteReport(copy)) "SALUTE" else "LFI"
+    val legacySalute = isSaluteReport(copy)
+    val format = if (legacySalute) "SALUTE" else "FIELD_NODE"
     copy.put("report_format", format)
-    copy.put("schema_version", 1)
+    copy.put("schema_version", if (legacySalute) 1 else 2)
     copy.put("app_version", APP_VERSION)
-    if (format == "SALUTE") {
+    if (legacySalute) {
       copy.put("salute", saluteObject(copy.optString("notes", "")))
+    } else if (!copy.has("salute")) {
+      copy.remove("salute")
     }
     return copy
   }
@@ -851,9 +855,11 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
         "longitude",
         cursor.getDouble(cursor.getColumnIndexOrThrow("longitude"))
     )
+    putString("location_description", cursor.getString(cursor.getColumnIndexOrThrow("location_description")))
     putString("type", cursor.getString(cursor.getColumnIndexOrThrow("type")))
     putString("source_reliability", cursor.getString(cursor.getColumnIndexOrThrow("source_reliability")))
     putString("notes", cursor.getString(cursor.getColumnIndexOrThrow("notes")))
+    putMap("salute", saluteMapFromJson(cursor.getString(cursor.getColumnIndexOrThrow("salute_json"))))
     putArray("photos", jsonToArray(cursor.getString(cursor.getColumnIndexOrThrow("photos"))))
   }
 
@@ -870,9 +876,14 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
           "longitude",
           cursor.getDouble(cursor.getColumnIndexOrThrow("longitude"))
       )
+      put("location_description", cursor.getString(cursor.getColumnIndexOrThrow("location_description")))
       put("type", cursor.getString(cursor.getColumnIndexOrThrow("type")))
       put("source_reliability", cursor.getString(cursor.getColumnIndexOrThrow("source_reliability")))
       put("notes", cursor.getString(cursor.getColumnIndexOrThrow("notes")))
+      val saluteJson = cursor.getString(cursor.getColumnIndexOrThrow("salute_json"))
+      if (hasSaluteContent(saluteJson)) {
+        put("salute", saluteObjectFromJson(saluteJson))
+      }
       put("photos", JSONArray(cursor.getString(cursor.getColumnIndexOrThrow("photos"))))
       if (isSaluteReport(this)) {
         remove("source_reliability")
@@ -888,9 +899,11 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     val longitude = values.getAsDouble("longitude")
     if (latitude == null) putNull("latitude") else putDouble("latitude", latitude)
     if (longitude == null) putNull("longitude") else putDouble("longitude", longitude)
+    putString("location_description", values.getAsString("location_description") ?: "")
     putString("type", values.getAsString("type"))
     putString("source_reliability", values.getAsString("source_reliability") ?: "F")
     putString("notes", values.getAsString("notes"))
+    putMap("salute", saluteMapFromJson(values.getAsString("salute_json")))
     putArray("photos", jsonToArray(values.getAsString("photos")))
   }
 
@@ -902,6 +915,53 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
       }
     }
     return json.toString()
+  }
+
+  private fun saluteJsonFromReport(report: ReadableMap): String {
+    if (!report.hasKey("salute") || report.isNull("salute")) {
+      return "{}"
+    }
+    val salute = report.getMap("salute") ?: return "{}"
+    return JSONObject().apply {
+      put("size", stringValue(salute, "size"))
+      put("activity", stringValue(salute, "activity"))
+      put("location", stringValue(salute, "location"))
+      put("unit", stringValue(salute, "unit"))
+      put("time_observed", stringValue(salute, "time_observed"))
+      put("equipment", stringValue(salute, "equipment"))
+    }.toString()
+  }
+
+  private fun saluteMapFromJson(value: String?) = Arguments.createMap().apply {
+    val json = JSONObject(value ?: "{}")
+    putString("size", json.optString("size", ""))
+    putString("activity", json.optString("activity", ""))
+    putString("location", json.optString("location", ""))
+    putString("unit", json.optString("unit", ""))
+    putString("time_observed", json.optString("time_observed", ""))
+    putString("equipment", json.optString("equipment", ""))
+  }
+
+  private fun saluteObjectFromJson(value: String?): JSONObject {
+    val json = JSONObject(value ?: "{}")
+    return JSONObject().apply {
+      put("Size", json.optString("size", ""))
+      put("Activity", json.optString("activity", ""))
+      put("Location", json.optString("location", ""))
+      put("Unit", json.optString("unit", ""))
+      put("Time", json.optString("time_observed", ""))
+      put("Equipment", json.optString("equipment", ""))
+    }
+  }
+
+  private fun hasSaluteContent(value: String?): Boolean {
+    val json = JSONObject(value ?: "{}")
+    return listOf("size", "activity", "location", "unit", "time_observed", "equipment")
+        .any { key -> json.optString(key, "").isNotBlank() }
+  }
+
+  private fun stringValue(map: ReadableMap, key: String): String {
+    return if (map.hasKey(key) && !map.isNull(key)) map.getString(key) ?: "" else ""
   }
 
   private fun jsonToArray(value: String?) = Arguments.createArray().apply {
@@ -922,7 +982,7 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
 
   private fun draftId(kind: String): String {
     val normalized = kind.trim().uppercase(Locale.US)
-    if (normalized != "LFI" && normalized != "SALUTE") {
+    if (normalized != "REPORT" && normalized != "LFI" && normalized != "SALUTE") {
       throw IllegalArgumentException("Unsupported draft type.")
     }
     return "DRAFT_$normalized"
@@ -948,12 +1008,12 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     private const val LAST_KNOWN_LOCATION_MAX_AGE_MS = 5 * 60 * 1_000L
     private const val PIN_HASH_KEY = "pin_hash_sha256"
     private const val THEME_MODE_KEY = "theme_mode"
-    private const val APP_VERSION = "0.5.3"
+    private const val APP_VERSION = "0.6.1"
   }
 }
 
 private class FieldNodeDatabase(context: ReactApplicationContext) :
-    SQLiteOpenHelper(context, "nergalith_field_node.db", null, 2) {
+    SQLiteOpenHelper(context, "nergalith_field_node.db", null, 3) {
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL(
         """
@@ -963,9 +1023,11 @@ private class FieldNodeDatabase(context: ReactApplicationContext) :
           timestamp TEXT NOT NULL,
           latitude REAL,
           longitude REAL,
+          location_description TEXT NOT NULL DEFAULT '',
           type TEXT NOT NULL,
           source_reliability TEXT NOT NULL DEFAULT 'F',
           notes TEXT NOT NULL,
+          salute_json TEXT NOT NULL DEFAULT '{}',
           photos TEXT NOT NULL
         )
         """.trimIndent()
@@ -976,5 +1038,128 @@ private class FieldNodeDatabase(context: ReactApplicationContext) :
     if (oldVersion < 2) {
       db.execSQL("ALTER TABLE reports ADD COLUMN source_reliability TEXT NOT NULL DEFAULT 'F'")
     }
+    if (oldVersion < 3) {
+      db.execSQL("ALTER TABLE reports ADD COLUMN location_description TEXT NOT NULL DEFAULT ''")
+      db.execSQL("ALTER TABLE reports ADD COLUMN salute_json TEXT NOT NULL DEFAULT '{}'")
+      migrateLegacyDrafts(db)
+    }
+  }
+
+  private fun migrateLegacyDrafts(db: SQLiteDatabase) {
+    db.rawQuery(
+            """
+            SELECT report_id, notes, timestamp
+            FROM reports
+            WHERE report_id IN ('DRAFT_LFI', 'DRAFT_SALUTE')
+            ORDER BY timestamp DESC
+            LIMIT 1
+            """.trimIndent(),
+            null
+        )
+        .use { cursor ->
+          if (!cursor.moveToFirst()) {
+            return
+          }
+
+          val legacyDraftId = cursor.getString(0)
+          val legacyDraftJson = cursor.getString(1)
+          val legacyTimestamp = cursor.getString(2)
+          val unifiedDraft =
+              if (legacyDraftId == "DRAFT_SALUTE") {
+                unifiedDraftFromSalute(legacyDraftJson, db)
+              } else {
+                unifiedDraftFromLfi(legacyDraftJson)
+              }
+
+          val values = ContentValues().apply {
+            put("report_id", "DRAFT_REPORT")
+            put("observer", "")
+            put("timestamp", legacyTimestamp)
+            put("latitude", null as Double?)
+            put("longitude", null as Double?)
+            put("location_description", "")
+            put("type", "Other")
+            put("source_reliability", "F")
+            put("notes", unifiedDraft.toString())
+            put("salute_json", "{}")
+            put("photos", "[]")
+          }
+          db.insertWithOnConflict("reports", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+        }
+
+    db.delete("reports", "report_id IN (?, ?)", arrayOf("DRAFT_LFI", "DRAFT_SALUTE"))
+  }
+
+  private fun unifiedDraftFromLfi(value: String): JSONObject {
+    val draft = JSONObject(value)
+    draft.put("location_description", draft.optString("location_description", ""))
+    draft.put("source_reliability", draft.optString("source_reliability", "F"))
+    draft.put("salute", emptySaluteJson())
+    if (!draft.has("photos")) {
+      draft.put("photos", JSONArray())
+    }
+    return draft
+  }
+
+  private fun unifiedDraftFromSalute(value: String, db: SQLiteDatabase): JSONObject {
+    val draft = JSONObject(value)
+    return JSONObject().apply {
+      put("report_id", nextFrDraftId(db, draft.optString("report_id")))
+      put("observer", draft.optString("observer", ""))
+      put("timestamp", draft.optString("timestamp", isoNow()))
+      put("latitude", if (draft.isNull("latitude")) JSONObject.NULL else draft.optDouble("latitude"))
+      put("longitude", if (draft.isNull("longitude")) JSONObject.NULL else draft.optDouble("longitude"))
+      put("location_description", "")
+      put("type", "Activity")
+      put("source_reliability", "F")
+      put("notes", "")
+      put("photos", draft.optJSONArray("photos") ?: JSONArray())
+      put(
+          "salute",
+          JSONObject().apply {
+            put("size", draft.optString("size", ""))
+            put("activity", draft.optString("activity", ""))
+            put("location", draft.optString("location", ""))
+            put("unit", draft.optString("unit", ""))
+            put("time_observed", draft.optString("time_observed", ""))
+            put("equipment", draft.optString("equipment", ""))
+          }
+      )
+    }
+  }
+
+  private fun nextFrDraftId(db: SQLiteDatabase, existingId: String): String {
+    if (existingId.startsWith("FR-")) {
+      return existingId
+    }
+    db.rawQuery(
+            "SELECT report_id FROM reports WHERE report_id LIKE 'FR-%' AND report_id NOT LIKE 'DRAFT_%' ORDER BY report_id DESC LIMIT 1",
+            null
+        )
+        .use { cursor ->
+          val next =
+              if (cursor.moveToFirst()) {
+                val lastNumber = cursor.getString(0).removePrefix("FR-").toIntOrNull() ?: 0
+                lastNumber + 1
+              } else {
+                1
+              }
+          return String.format(Locale.US, "FR-%04d", next)
+        }
+  }
+
+  private fun emptySaluteJson(): JSONObject {
+    return JSONObject().apply {
+      put("size", "")
+      put("activity", "")
+      put("location", "")
+      put("unit", "")
+      put("time_observed", "")
+      put("equipment", "")
+    }
+  }
+
+  private fun isoNow(): String {
+    return SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).format(Date())
   }
 }

@@ -17,25 +17,22 @@ import {
 } from 'react-native';
 import {
   FieldNode,
+  emptySaluteDetail,
   formatDate,
-  isSaluteReport,
+  hasSaluteDetail,
+  isLegacySaluteReport,
   messageFrom,
   requestCameraPermission,
   requestLocationPermission,
+  requestMicrophonePermission,
   type ExportResult,
   type FieldReport,
   type ReportType,
+  type SaluteDetail,
 } from './src/utils/fieldNode';
-import SaluteWizard, {createSaluteDraft} from './src/screens/salute/SaluteWizard';
-import {
-  emptySaluteDraft,
-  saluteDraftFromReport,
-  type SaluteDraft,
-} from './src/screens/salute/saluteTypes';
 
 type Screen =
   | 'home'
-  | 'salute_wizard'
   | 'new'
   | 'saved'
   | 'export'
@@ -45,37 +42,29 @@ type Screen =
   | 'erase_confirm_1'
   | 'erase_confirm_2';
 
-const REPORT_TYPES: ReportType[] = [
-  'Person',
-  'Vehicle',
-  'Activity',
-  'Infrastructure',
-  'Other',
-];
+const REPORT_TYPES: ReportType[] = ['Person', 'Vehicle', 'Activity', 'Infrastructure', 'Other'];
 
 const RELIABILITIES = [
-  {
-    code: 'A',
-    label: 'A - Very reliable',
-    tip: 'The source often gives good information.',
-    color: '#16a34a',
-  },
+  {code: 'A', label: 'A - Very reliable', tip: 'The source often gives good information.', color: '#16a34a'},
   {code: 'B', label: 'B - Reliable', tip: 'The source is generally correct.', color: '#84cc16'},
-  {
-    code: 'C',
-    label: 'C - Medium',
-    tip: 'Useful information, but verify it.',
-    color: '#eab308',
-  },
+  {code: 'C', label: 'C - Medium', tip: 'Useful information, but verify it.', color: '#eab308'},
   {code: 'D', label: 'D - Low', tip: 'The source may be wrong.', color: '#f97316'},
-  {
-    code: 'E',
-    label: 'E - Not reliable',
-    tip: 'Source is known as unreliable.',
-    color: '#ef4444',
-  },
+  {code: 'E', label: 'E - Not reliable', tip: 'Source is known as unreliable.', color: '#ef4444'},
   {code: 'F', label: 'F - Unknown', tip: 'Reliability is not known.', color: '#6b7280'},
 ] as const;
+
+const SALUTE_FIELDS: {
+  key: keyof SaluteDetail;
+  label: string;
+  placeholder: string;
+}[] = [
+  {key: 'size', label: 'Size', placeholder: 'How many?'},
+  {key: 'activity', label: 'Activity', placeholder: 'What are they doing?'},
+  {key: 'location', label: 'Location', placeholder: '600m east of CP Alpha'},
+  {key: 'unit', label: 'Unit', placeholder: 'Who?'},
+  {key: 'time_observed', label: 'Time', placeholder: 'When?'},
+  {key: 'equipment', label: 'Equipment', placeholder: 'What equipment?'},
+];
 
 const NERGALITH_LOGO = require('./assets/nergalith-field-node-logo.png');
 
@@ -85,10 +74,12 @@ const emptyReport = (reportId = ''): FieldReport => ({
   timestamp: new Date().toISOString(),
   latitude: null,
   longitude: null,
+  location_description: '',
   type: 'Person',
   source_reliability: 'F',
   notes: '',
   photos: [],
+  salute: emptySaluteDetail(),
 });
 
 function emptyPinState() {
@@ -101,16 +92,26 @@ function emptyPinState() {
   };
 }
 
+function normalizeReport(report: FieldReport): FieldReport {
+  return {
+    ...emptyReport(report.report_id),
+    ...report,
+    source_reliability: report.source_reliability || 'F',
+    location_description: report.location_description || '',
+    photos: [...(report.photos || [])],
+    salute: {...emptySaluteDetail(), ...(report.salute || {})},
+  };
+}
+
 function App(): React.JSX.Element {
   const [dark, setDark] = useState(true);
   const styles = useMemo(() => makeStyles(dark), [dark]);
   const [screen, setScreen] = useState<Screen>('home');
   const [reports, setReports] = useState<FieldReport[]>([]);
   const [draft, setDraft] = useState<FieldReport>(emptyReport());
-  const [saluteDraft, setSaluteDraft] = useState<SaluteDraft>(emptySaluteDraft());
+  const [tacticalOpen, setTacticalOpen] = useState(false);
   const [lastSavedReportId, setLastSavedReportId] = useState<string | null>(null);
   const [lastExportResult, setLastExportResult] = useState<ExportResult | null>(null);
-  const [lastSavedFormat, setLastSavedFormat] = useState<'LFI' | 'SALUTE'>('LFI');
   const [pinState, setPinState] = useState(emptyPinState());
   const [draftPrompted, setDraftPrompted] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -128,8 +129,7 @@ function App(): React.JSX.Element {
           configured: pinConfigured,
           unlocked: !pinConfigured,
         }));
-        const saved = await FieldNode.listReports();
-        setReports(saved);
+        await refreshReports();
       } catch (error) {
         Alert.alert('Startup error', messageFrom(error));
       }
@@ -170,76 +170,43 @@ function App(): React.JSX.Element {
       return;
     }
     const timeout = setTimeout(() => {
-      FieldNode.saveDraft('LFI', JSON.stringify(draft)).catch(() => undefined);
+      FieldNode.saveDraft('REPORT', JSON.stringify(draft)).catch(() => undefined);
     }, 700);
     return () => clearTimeout(timeout);
   }, [draft, screen]);
 
-  useEffect(() => {
-    if (screen !== 'salute_wizard' || !saluteDraft.report_id) {
-      return;
-    }
-    const timeout = setTimeout(() => {
-      FieldNode.saveDraft('SALUTE', JSON.stringify(saluteDraft)).catch(() => undefined);
-    }, 700);
-    return () => clearTimeout(timeout);
-  }, [saluteDraft, screen]);
-
   async function refreshReports() {
     const saved = await FieldNode.listReports();
-    setReports(saved);
+    setReports(saved.map(normalizeReport));
   }
 
   async function promptForDraftResume() {
-    const [lfiDraftJson, saluteDraftJson] = await Promise.all([
-      FieldNode.loadDraft('LFI'),
-      FieldNode.loadDraft('SALUTE'),
-    ]);
-
-    if (!lfiDraftJson && !saluteDraftJson) {
+    const draftJson = await FieldNode.loadDraft('REPORT');
+    if (!draftJson) {
       return;
     }
 
     const buttons: AlertButton[] = [
       {
-        text: 'Discard',
-        style: 'destructive' as const,
-        onPress: () => {
-          FieldNode.clearDraft('LFI').catch(() => undefined);
-          FieldNode.clearDraft('SALUTE').catch(() => undefined);
-        },
-      },
-    ];
-
-    if (saluteDraftJson) {
-      buttons.unshift({
-        text: 'Resume SALUTE',
+        text: 'Resume Report',
         onPress: () => {
           try {
-            const parsed = JSON.parse(saluteDraftJson) as SaluteDraft;
-            setSaluteDraft(parsed);
-            setScreen('salute_wizard');
-          } catch {
-            Alert.alert('Draft error', 'The saved SALUTE draft could not be restored.');
-          }
-        },
-      });
-    }
-
-    if (lfiDraftJson) {
-      buttons.unshift({
-        text: 'Resume LFI',
-        onPress: () => {
-          try {
-            const parsed = JSON.parse(lfiDraftJson) as FieldReport;
-            setDraft({...parsed, source_reliability: parsed.source_reliability || 'F'});
+            const parsed = JSON.parse(draftJson) as FieldReport;
+            const next = normalizeReport(parsed);
+            setDraft(next);
+            setTacticalOpen(hasSaluteDetail(next.salute));
             setScreen('new');
           } catch {
-            Alert.alert('Draft error', 'The saved LFI draft could not be restored.');
+            Alert.alert('Draft error', 'The saved report draft could not be restored.');
           }
         },
-      });
-    }
+      },
+      {
+        text: 'Discard',
+        style: 'destructive' as const,
+        onPress: () => FieldNode.clearDraft('REPORT').catch(() => undefined),
+      },
+    ];
 
     Alert.alert('Resume draft?', 'An unfinished report draft is saved on this device.', buttons);
   }
@@ -287,20 +254,11 @@ function App(): React.JSX.Element {
     }
   }
 
-  async function openNewSalute() {
-    try {
-      const nextDraft = await createSaluteDraft();
-      setSaluteDraft(nextDraft);
-      setScreen('salute_wizard');
-    } catch (error) {
-      Alert.alert('SALUTE error', messageFrom(error));
-    }
-  }
-
   async function openNewReport() {
     try {
       const nextId = await FieldNode.getNextReportId();
       setDraft(emptyReport(nextId));
+      setTacticalOpen(false);
       setScreen('new');
     } catch (error) {
       Alert.alert('Report error', messageFrom(error));
@@ -308,16 +266,16 @@ function App(): React.JSX.Element {
   }
 
   function openEditReport(report: FieldReport) {
-    if (isSaluteReport(report)) {
-      setSaluteDraft(saluteDraftFromReport(report));
-      setScreen('salute_wizard');
+    if (isLegacySaluteReport(report)) {
+      Alert.alert(
+        'Legacy report',
+        'Legacy SL reports from test builds are view-only. New reports use the unified FR form.',
+      );
       return;
     }
-    setDraft({
-      ...report,
-      source_reliability: report.source_reliability || 'F',
-      photos: [...report.photos],
-    });
+    const next = normalizeReport(report);
+    setDraft(next);
+    setTacticalOpen(hasSaluteDetail(next.salute));
     setScreen('new');
   }
 
@@ -333,17 +291,6 @@ function App(): React.JSX.Element {
     suppressLockRef.current = false;
   }
 
-  function showSavedConfirmation(
-    reportId: string,
-    format: 'LFI' | 'SALUTE',
-    exportResult: ExportResult,
-  ) {
-    setLastSavedReportId(reportId);
-    setLastSavedFormat(format);
-    setLastExportResult(exportResult);
-    setScreen('save_confirm');
-  }
-
   async function setThemeMode(nextDark: boolean) {
     setDark(nextDark);
     try {
@@ -353,7 +300,30 @@ function App(): React.JSX.Element {
     }
   }
 
-  async function saveDraft() {
+  function updateSalute(key: keyof SaluteDetail, value: string) {
+    setDraft(current => ({
+      ...current,
+      salute: {...current.salute, [key]: value},
+    }));
+  }
+
+  async function setVoiceField(key: keyof SaluteDetail) {
+    const granted = await requestMicrophonePermission();
+    if (!granted) {
+      Alert.alert('Microphone blocked', 'Microphone permission is required to use voice input.');
+      return;
+    }
+    try {
+      suppressPinForNativeIntent();
+      const text = await FieldNode.startVoiceInput();
+      updateSalute(key, text);
+    } catch (error) {
+      clearNativeIntentSuppression();
+      Alert.alert('Voice input failed', messageFrom(error));
+    }
+  }
+
+  async function saveReport() {
     if (!draft.observer.trim()) {
       Alert.alert('Observer required', 'Enter an observer name before saving.');
       return;
@@ -363,9 +333,11 @@ function App(): React.JSX.Element {
       const report = {...draft, timestamp: draft.timestamp || new Date().toISOString()};
       await FieldNode.saveReport(report);
       const exportResult = await FieldNode.exportReport(report.report_id);
-      await FieldNode.clearDraft('LFI');
+      await FieldNode.clearDraft('REPORT');
       await refreshReports();
-      showSavedConfirmation(report.report_id, 'LFI', exportResult);
+      setLastSavedReportId(report.report_id);
+      setLastExportResult(exportResult);
+      setScreen('save_confirm');
     } catch (error) {
       Alert.alert('Save or export failed', messageFrom(error));
     } finally {
@@ -444,14 +416,8 @@ function App(): React.JSX.Element {
         `Saved ${exportResult.filename}\n${exportResult.reportId}/report.json\n${exportResult.photoCount} photo(s) inside ZIP.\n\n${exportResult.path}`,
         [
           {text: 'OK', style: 'cancel'},
-          {
-            text: 'Open Downloads',
-            onPress: openExportsFolder,
-          },
-          {
-            text: 'Share',
-            onPress: () => shareExport(exportResult),
-          },
+          {text: 'Open Downloads', onPress: openExportsFolder},
+          {text: 'Share', onPress: () => shareExport(exportResult)},
         ],
       );
     } catch (error) {
@@ -483,7 +449,6 @@ function App(): React.JSX.Element {
       await FieldNode.eraseAllData();
       setReports([]);
       setDraft(emptyReport());
-      setSaluteDraft(emptySaluteDraft());
       setLastSavedReportId(null);
       setLastExportResult(null);
       setDraftPrompted(true);
@@ -510,17 +475,17 @@ function App(): React.JSX.Element {
   };
 
   const headerSubtitle =
-    screen === 'salute_wizard'
-      ? 'SALUTE report'
-      : screen === 'new' || screen === 'saved'
-        ? 'LFI report'
+    screen === 'new'
+      ? 'Unified report'
+      : screen === 'saved'
+        ? 'Saved reports'
         : screen === 'save_confirm'
           ? 'Saved report'
-        : screen === 'reference'
-          ? 'Reference'
-          : screen === 'settings' || screen.startsWith('erase_')
-            ? 'Settings'
-          : 'Field Node v0.5.3';
+          : screen === 'reference'
+            ? 'Reference'
+            : screen === 'settings' || screen.startsWith('erase_')
+              ? 'Settings'
+              : 'Field Node v0.6';
 
   if (!pinState.unlocked) {
     return (
@@ -590,10 +555,9 @@ function App(): React.JSX.Element {
 
       {screen === 'home' ? (
         <View style={styles.home}>
-          <Text style={styles.versionText}>Field Node v0.5.3</Text>
+          <Text style={styles.versionText}>Field Node v0.6</Text>
           <View style={styles.tileGrid}>
-            <MenuTile label="LFI" detail="Field report" onPress={openNewReport} styles={styles} />
-            <MenuTile label="SALUTE" detail="Quick report" onPress={openNewSalute} styles={styles} />
+            <MenuTile label="New Report" detail="Unified field report" onPress={openNewReport} styles={styles} />
             <MenuTile label="Saved Reports" detail={`View what you recorded - ${reports.length} stored`} onPress={() => setScreen('saved')} styles={styles} />
             <MenuTile label="Export" detail="Bundle reports for transfer" onPress={() => setScreen('export')} styles={styles} />
             <MenuTile label="Reference" detail="Offline notes" onPress={() => setScreen('reference')} styles={styles} />
@@ -602,27 +566,10 @@ function App(): React.JSX.Element {
         </View>
       ) : null}
 
-      {screen === 'salute_wizard' ? (
-        <SaluteWizard
-          dark={dark}
-          initialDraft={saluteDraft}
-          onDraftChange={setSaluteDraft}
-          onSaved={async (reportId, exportResult) => {
-            await FieldNode.clearDraft('SALUTE');
-            await refreshReports();
-            showSavedConfirmation(reportId, 'SALUTE', exportResult);
-          }}
-          onBeforeVoice={suppressPinForNativeIntent}
-          onBeforePhoto={suppressPinForNativeIntent}
-          onNativeIntentFailed={clearNativeIntentSuppression}
-          onClose={goHome}
-        />
-      ) : null}
-
       {screen === 'new' ? (
         <ScrollView contentContainerStyle={styles.form}>
           <Text style={styles.sectionTitle}>
-            {reports.some(report => report.report_id === draft.report_id) ? 'Edit LFI Report' : 'New LFI Report'}
+            {reports.some(report => report.report_id === draft.report_id) ? 'Edit Report' : 'New Report'}
           </Text>
           <Readonly label="Report ID" value={draft.report_id} styles={styles} />
           <Readonly label="Date/Time" value={formatDate(draft.timestamp)} styles={styles} />
@@ -647,6 +594,16 @@ function App(): React.JSX.Element {
               </TouchableOpacity>
             ))}
           </View>
+          <Label text="Location Description" styles={styles} />
+          <TextInput
+            style={styles.input}
+            value={draft.location_description}
+            onChangeText={location_description =>
+              setDraft(current => ({...current, location_description}))
+            }
+            placeholder="Two men near Burger King on Lanshire Road"
+            placeholderTextColor={dark ? '#87919b' : '#68737d'}
+          />
           <Label text="Source Reliability" styles={styles} />
           <View style={styles.reliabilityGrid}>
             {RELIABILITIES.map(reliability => {
@@ -660,10 +617,7 @@ function App(): React.JSX.Element {
                     selected && styles.reliabilitySelected,
                   ]}
                   onPress={() =>
-                    setDraft(current => ({
-                      ...current,
-                      source_reliability: reliability.code,
-                    }))
+                    setDraft(current => ({...current, source_reliability: reliability.code}))
                   }
                   activeOpacity={0.86}>
                   <Text style={styles.reliabilityCode}>{reliability.code}</Text>
@@ -702,6 +656,34 @@ function App(): React.JSX.Element {
             placeholder="White pickup observed near checkpoint."
             placeholderTextColor={dark ? '#87919b' : '#68737d'}
           />
+          <TouchableOpacity
+            style={styles.collapseHeader}
+            onPress={() => setTacticalOpen(current => !current)}
+            activeOpacity={0.86}>
+            <Text style={styles.collapseTitle}>Tactical Detail (SALUTE)</Text>
+            <Text style={styles.collapseStatus}>{tacticalOpen ? 'Hide' : 'Show optional'}</Text>
+          </TouchableOpacity>
+          {tacticalOpen ? (
+            <View style={styles.tacticalBox}>
+              {SALUTE_FIELDS.map(field => (
+                <View key={field.key}>
+                  <Label text={field.label} styles={styles} />
+                  <View style={styles.inputRow}>
+                    <TextInput
+                      style={styles.input}
+                      value={draft.salute[field.key]}
+                      onChangeText={value => updateSalute(field.key, value)}
+                      placeholder={field.placeholder}
+                      placeholderTextColor={dark ? '#87919b' : '#68737d'}
+                    />
+                    <TouchableOpacity style={styles.voiceButton} onPress={() => setVoiceField(field.key)}>
+                      <Text style={styles.voiceText}>Mic</Text>
+                    </TouchableOpacity>
+                  </View>
+                </View>
+              ))}
+            </View>
+          ) : null}
           <Label text="Photo Attachment" styles={styles} />
           <TouchableOpacity style={styles.secondaryButton} onPress={takePhoto} disabled={loading}>
             <Text style={styles.secondaryText}>{loading ? 'Camera...' : 'Take Photo'}</Text>
@@ -720,7 +702,7 @@ function App(): React.JSX.Element {
               </TouchableOpacity>
             </View>
           ))}
-          <BigButton label={loading ? 'Saving...' : 'Save Report'} onPress={saveDraft} disabled={loading} styles={styles} />
+          <BigButton label={loading ? 'Saving...' : 'Save Report'} onPress={saveReport} disabled={loading} styles={styles} />
         </ScrollView>
       ) : null}
 
@@ -732,19 +714,14 @@ function App(): React.JSX.Element {
           </Text>
           <Text style={styles.confirmPath}>{lastExportResult.path}</Text>
           <View style={styles.confirmActions}>
-            <BigButton label="New LFI Report" onPress={openNewReport} styles={styles} />
-            <BigButton label="New SALUTE Report" onPress={openNewSalute} styles={styles} />
-            <TouchableOpacity
-              style={styles.secondaryButton}
-              onPress={() => setScreen('saved')}
-              activeOpacity={0.86}>
+            <BigButton label="New Report" onPress={openNewReport} styles={styles} />
+            <TouchableOpacity style={styles.secondaryButton} onPress={() => setScreen('saved')} activeOpacity={0.86}>
               <Text style={styles.secondaryText}>View Saved Reports</Text>
             </TouchableOpacity>
             <TouchableOpacity style={styles.secondaryButton} onPress={goHome} activeOpacity={0.86}>
               <Text style={styles.secondaryText}>Home</Text>
             </TouchableOpacity>
           </View>
-          <Text style={styles.latestText}>Report type: {lastSavedFormat}</Text>
         </View>
       ) : null}
 
@@ -757,14 +734,14 @@ function App(): React.JSX.Element {
           highlightId={lastSavedReportId}
           savedMessage={
             lastSavedReportId
-              ? `${lastSavedReportId} saved successfully. It is stored locally on this device.`
+              ? `${lastSavedReportId} saved successfully and exported to Downloads/NergalithFieldNode.`
               : undefined
           }
           styles={styles}
           actions={(report: FieldReport) => (
             <View style={styles.rowActions}>
               <TouchableOpacity style={styles.smallButton} onPress={() => openEditReport(report)}>
-                <Text style={styles.smallButtonText}>Edit</Text>
+                <Text style={styles.smallButtonText}>{isLegacySaluteReport(report) ? 'View only' : 'Edit'}</Text>
               </TouchableOpacity>
               <TouchableOpacity style={styles.dangerButton} onPress={() => deleteReport(report.report_id)}>
                 <Text style={styles.dangerText}>Delete</Text>
@@ -937,16 +914,17 @@ function ReportList({
         <View style={[styles.reportCard, item.report_id === highlightId && styles.reportCardHighlight]}>
           <View style={styles.reportTopLine}>
             <Text style={styles.reportId}>{item.report_id}</Text>
-            <Text style={styles.reportType}>{isSaluteReport(item) ? 'SALUTE' : item.type}</Text>
+            <Text style={styles.reportType}>{isLegacySaluteReport(item) ? 'Legacy' : item.type}</Text>
           </View>
-          {item.report_id === highlightId ? (
-            <Text style={styles.savedTag}>Just saved</Text>
-          ) : null}
+          {item.report_id === highlightId ? <Text style={styles.savedTag}>Just saved</Text> : null}
           <Text style={styles.reportMeta}>{formatDate(item.timestamp)}</Text>
           <Text style={styles.reportMeta}>Observer: {item.observer || 'Not set'}</Text>
           <Text style={styles.reportMeta}>
             {item.latitude != null && item.longitude != null ? 'GPS captured' : 'No GPS'} - {item.photos.length} photo(s)
           </Text>
+          {item.location_description ? (
+            <Text style={styles.reportMeta}>Location: {item.location_description}</Text>
+          ) : null}
           <Text style={styles.reportNotes} numberOfLines={3}>{item.notes || 'No notes'}</Text>
           {actions(item)}
         </View>
@@ -1148,13 +1126,7 @@ function makeStyles(dark: boolean) {
     },
     reliabilitySelected: {borderWidth: 3, borderColor: colors.text},
     reliabilityCode: {color: '#ffffff', fontSize: 18, fontWeight: '900'},
-    reliabilityHelp: {
-      color: colors.muted,
-      fontSize: 15,
-      fontWeight: '700',
-      marginTop: 8,
-      lineHeight: 21,
-    },
+    reliabilityHelp: {color: colors.muted, fontSize: 15, fontWeight: '700', marginTop: 8, lineHeight: 21},
     coordinateBox: {
       borderWidth: 1,
       borderColor: colors.border,
@@ -1174,6 +1146,38 @@ function makeStyles(dark: boolean) {
       marginTop: 4,
     },
     secondaryText: {color: colors.accent, fontSize: 18, fontWeight: '800', textAlign: 'center'},
+    collapseHeader: {
+      minHeight: 58,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surface,
+      marginTop: 18,
+      paddingHorizontal: 14,
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 12,
+    },
+    collapseTitle: {flex: 1, color: colors.text, fontSize: 18, fontWeight: '900'},
+    collapseStatus: {color: colors.accent, fontSize: 15, fontWeight: '800'},
+    tacticalBox: {
+      borderLeftWidth: 4,
+      borderLeftColor: colors.accent,
+      paddingLeft: 12,
+      marginTop: 4,
+    },
+    inputRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
+    voiceButton: {
+      width: 58,
+      minHeight: 56,
+      borderRadius: 8,
+      borderWidth: 1,
+      borderColor: colors.border,
+      backgroundColor: colors.surfaceAlt,
+      justifyContent: 'center',
+      alignItems: 'center',
+    },
+    voiceText: {color: colors.text, fontSize: 16, fontWeight: '900'},
     photoRow: {
       minHeight: 48,
       marginTop: 8,
@@ -1252,11 +1256,7 @@ function makeStyles(dark: boolean) {
     confirmActions: {gap: 10, marginTop: 10},
     settings: {padding: 18},
     settingLine: {color: colors.text, fontSize: 18, lineHeight: 27, marginBottom: 12},
-    themeToggleRow: {
-      flexDirection: 'row',
-      gap: 10,
-      marginBottom: 16,
-    },
+    themeToggleRow: {flexDirection: 'row', gap: 10, marginBottom: 16},
     themeToggleButton: {
       flex: 1,
       minHeight: 56,
@@ -1267,19 +1267,9 @@ function makeStyles(dark: boolean) {
       justifyContent: 'center',
       paddingHorizontal: 14,
     },
-    themeToggleSelected: {
-      borderColor: colors.accent,
-      backgroundColor: colors.accent,
-    },
-    themeToggleText: {
-      color: colors.text,
-      fontSize: 18,
-      fontWeight: '800',
-      textAlign: 'center',
-    },
-    themeToggleTextSelected: {
-      color: colors.accentText,
-    },
+    themeToggleSelected: {borderColor: colors.accent, backgroundColor: colors.accent},
+    themeToggleText: {color: colors.text, fontSize: 18, fontWeight: '800', textAlign: 'center'},
+    themeToggleTextSelected: {color: colors.accentText},
     eraseButton: {
       minHeight: 68,
       borderRadius: 8,
@@ -1289,24 +1279,9 @@ function makeStyles(dark: boolean) {
       paddingHorizontal: 18,
       marginTop: 20,
     },
-    eraseButtonText: {
-      color: colors.danger,
-      fontSize: 22,
-      fontWeight: '900',
-      textAlign: 'center',
-    },
-    eraseScreen: {
-      flex: 1,
-      padding: 22,
-      justifyContent: 'center',
-      gap: 16,
-    },
-    eraseTitle: {
-      color: colors.danger,
-      fontSize: 31,
-      fontWeight: '900',
-      textAlign: 'center',
-    },
+    eraseButtonText: {color: colors.danger, fontSize: 22, fontWeight: '900', textAlign: 'center'},
+    eraseScreen: {flex: 1, padding: 22, justifyContent: 'center', gap: 16},
+    eraseTitle: {color: colors.danger, fontSize: 31, fontWeight: '900', textAlign: 'center'},
     eraseBody: {
       color: colors.text,
       fontSize: 21,
@@ -1322,12 +1297,7 @@ function makeStyles(dark: boolean) {
       justifyContent: 'center',
       paddingHorizontal: 18,
     },
-    eraseYesText: {
-      color: colors.accentText,
-      fontSize: 22,
-      fontWeight: '900',
-      textAlign: 'center',
-    },
+    eraseYesText: {color: colors.accentText, fontSize: 22, fontWeight: '900', textAlign: 'center'},
     eraseNoButton: {
       minHeight: 76,
       borderRadius: 8,
@@ -1337,12 +1307,7 @@ function makeStyles(dark: boolean) {
       justifyContent: 'center',
       paddingHorizontal: 18,
     },
-    eraseNoText: {
-      color: colors.text,
-      fontSize: 22,
-      fontWeight: '900',
-      textAlign: 'center',
-    },
+    eraseNoText: {color: colors.text, fontSize: 22, fontWeight: '900', textAlign: 'center'},
   });
 }
 
