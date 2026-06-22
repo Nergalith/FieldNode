@@ -1008,7 +1008,7 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     private const val LAST_KNOWN_LOCATION_MAX_AGE_MS = 5 * 60 * 1_000L
     private const val PIN_HASH_KEY = "pin_hash_sha256"
     private const val THEME_MODE_KEY = "theme_mode"
-    private const val APP_VERSION = "0.6.1"
+    private const val APP_VERSION = "0.6.2"
   }
 }
 

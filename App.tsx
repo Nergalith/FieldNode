@@ -30,6 +30,7 @@ import {
   type ReportType,
   type SaluteDetail,
 } from './src/utils/fieldNode';
+import ReferenceScreen from './src/components/ReferenceScreen';
 
 type Screen =
   | 'home'
@@ -485,7 +486,7 @@ function App(): React.JSX.Element {
             ? 'Reference'
             : screen === 'settings' || screen.startsWith('erase_')
               ? 'Settings'
-              : 'Field Node v0.6';
+              : 'Field Node v0.6.2';
 
   if (!pinState.unlocked) {
     return (
@@ -555,12 +556,12 @@ function App(): React.JSX.Element {
 
       {screen === 'home' ? (
         <View style={styles.home}>
-          <Text style={styles.versionText}>Field Node v0.6</Text>
+          <Text style={styles.versionText}>Field Node v0.6.2</Text>
           <View style={styles.tileGrid}>
             <MenuTile label="New Report" detail="Unified field report" onPress={openNewReport} styles={styles} />
             <MenuTile label="Saved Reports" detail={`View what you recorded - ${reports.length} stored`} onPress={() => setScreen('saved')} styles={styles} />
             <MenuTile label="Export" detail="Bundle reports for transfer" onPress={() => setScreen('export')} styles={styles} />
-            <MenuTile label="Reference" detail="Offline notes" onPress={() => setScreen('reference')} styles={styles} />
+            <MenuTile label="Reference" detail="Offline reporting guides" onPress={() => setScreen('reference')} styles={styles} />
             <MenuTile label="Settings" detail="Device mode" onPress={() => setScreen('settings')} styles={styles} />
           </View>
         </View>
@@ -635,17 +636,6 @@ function App(): React.JSX.Element {
               </Text>
             );
           })()}
-          <Label text="GPS Coordinates" styles={styles} />
-          <View style={styles.coordinateBox}>
-            <Text style={styles.coordinateText}>
-              {draft.latitude != null && draft.longitude != null
-                ? `${draft.latitude.toFixed(5)}, ${draft.longitude.toFixed(5)}`
-                : 'No coordinates captured'}
-            </Text>
-            <TouchableOpacity style={styles.secondaryButton} onPress={captureLocation} disabled={loading}>
-              <Text style={styles.secondaryText}>Capture GPS</Text>
-            </TouchableOpacity>
-          </View>
           <Label text="Notes" styles={styles} />
           <TextInput
             style={[styles.input, styles.notes]}
@@ -702,6 +692,17 @@ function App(): React.JSX.Element {
               </TouchableOpacity>
             </View>
           ))}
+          <Label text="GPS Coordinates" styles={styles} />
+          <View style={styles.coordinateBox}>
+            <Text style={styles.coordinateText}>
+              {draft.latitude != null && draft.longitude != null
+                ? `${draft.latitude.toFixed(5)}, ${draft.longitude.toFixed(5)}`
+                : 'No coordinates captured'}
+            </Text>
+            <TouchableOpacity style={styles.secondaryButton} onPress={captureLocation} disabled={loading}>
+              <Text style={styles.secondaryText}>Capture GPS</Text>
+            </TouchableOpacity>
+          </View>
           <BigButton label={loading ? 'Saving...' : 'Save Report'} onPress={saveReport} disabled={loading} styles={styles} />
         </ScrollView>
       ) : null}
@@ -765,12 +766,7 @@ function App(): React.JSX.Element {
         />
       ) : null}
 
-      {screen === 'reference' ? (
-        <View style={styles.settings}>
-          <Text style={styles.sectionTitle}>Reference</Text>
-          <Text style={styles.settingLine}>Reference material will be stored here for offline use.</Text>
-        </View>
-      ) : null}
+      {screen === 'reference' ? <ReferenceScreen dark={dark} /> : null}
 
       {screen === 'settings' ? (
         <View style={styles.settings}>
