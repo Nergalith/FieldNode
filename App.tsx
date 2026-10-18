@@ -2,6 +2,7 @@ import React, {useEffect, useMemo, useRef, useState} from 'react';
 import {
   Alert,
   AppState,
+  DeviceEventEmitter,
   type AlertButton,
   type AppStateStatus,
   FlatList,
@@ -27,6 +28,7 @@ import {
   requestMicrophonePermission,
   type ExportResult,
   type FieldReport,
+  type PhotoAttachment,
   type ReportType,
   type SaluteDetail,
 } from './src/utils/fieldNode';
@@ -79,6 +81,9 @@ const emptyReport = (reportId = ''): FieldReport => ({
   type: 'Person',
   source_reliability: 'F',
   notes: '',
+  operator_notes: '',
+  source_statement: '',
+  source_audio: [],
   photos: [],
   salute: emptySaluteDetail(),
 });
@@ -99,9 +104,43 @@ function normalizeReport(report: FieldReport): FieldReport {
     ...report,
     source_reliability: report.source_reliability || 'F',
     location_description: report.location_description || '',
-    photos: [...(report.photos || [])],
+    operator_notes: report.operator_notes || '',
+    source_statement: report.source_statement || '',
+    source_audio: normalizeSourceAudio(report.source_audio),
+    photos: normalizePhotos(report.photos),
     salute: {...emptySaluteDetail(), ...(report.salute || {})},
   };
+}
+
+function normalizePhotos(photos: unknown): PhotoAttachment[] {
+  if (!Array.isArray(photos)) {
+    return [];
+  }
+  return photos
+    .map(photo => {
+      if (typeof photo === 'string') {
+        return {filename: photo, caption: ''};
+      }
+      if (photo && typeof photo === 'object') {
+        const value = photo as Partial<PhotoAttachment>;
+        return {
+          filename: typeof value.filename === 'string' ? value.filename : '',
+          caption: typeof value.caption === 'string' ? value.caption : '',
+        };
+      }
+      return {filename: '', caption: ''};
+    })
+    .filter(photo => photo.filename.trim().length > 0);
+}
+
+function normalizeSourceAudio(value: unknown): string[] {
+  if (typeof value === 'string') {
+    return value.trim() ? [value] : [];
+  }
+  if (!Array.isArray(value)) {
+    return [];
+  }
+  return value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
 }
 
 function App(): React.JSX.Element {
@@ -115,7 +154,10 @@ function App(): React.JSX.Element {
   const [lastExportResult, setLastExportResult] = useState<ExportResult | null>(null);
   const [pinState, setPinState] = useState(emptyPinState());
   const [draftPrompted, setDraftPrompted] = useState(false);
+  const [photoCaption, setPhotoCaption] = useState('');
   const [loading, setLoading] = useState(false);
+  const [recordingState, setRecordingState] = useState<'idle' | 'recording' | 'processing'>('idle');
+  const recordingStateRef = useRef<'idle' | 'recording' | 'processing'>('idle');
   const suppressLockRef = useRef(false);
 
   useEffect(() => {
@@ -159,6 +201,31 @@ function App(): React.JSX.Element {
   }, []);
 
   useEffect(() => {
+    const subscription = DeviceEventEmitter.addListener(
+      'FieldNodeSourceRecordingFailed',
+      (event: {message?: string; filename?: string; audioPreserved?: boolean}) => {
+        recordingStateRef.current = 'idle';
+        setRecordingState('idle');
+        if (event.audioPreserved && event.filename) {
+          setDraft(current => ({
+            ...current,
+            source_audio: current.source_audio.includes(event.filename!)
+              ? current.source_audio
+              : [...current.source_audio, event.filename!],
+          }));
+        }
+        Alert.alert(
+          'Recording stopped',
+          event.audioPreserved
+            ? `${event.message || 'Recording failed.'}\n\nThe captured audio was preserved.`
+            : event.message || 'Recording failed before usable audio was captured.',
+        );
+      },
+    );
+    return () => subscription.remove();
+  }, []);
+
+  useEffect(() => {
     if (!pinState.unlocked || draftPrompted) {
       return;
     }
@@ -195,6 +262,7 @@ function App(): React.JSX.Element {
             const parsed = JSON.parse(draftJson) as FieldReport;
             const next = normalizeReport(parsed);
             setDraft(next);
+            setPhotoCaption('');
             setTacticalOpen(hasSaluteDetail(next.salute));
             setScreen('new');
           } catch {
@@ -259,6 +327,7 @@ function App(): React.JSX.Element {
     try {
       const nextId = await FieldNode.getNextReportId();
       setDraft(emptyReport(nextId));
+      setPhotoCaption('');
       setTacticalOpen(false);
       setScreen('new');
     } catch (error) {
@@ -276,11 +345,16 @@ function App(): React.JSX.Element {
     }
     const next = normalizeReport(report);
     setDraft(next);
+    setPhotoCaption('');
     setTacticalOpen(hasSaluteDetail(next.salute));
     setScreen('new');
   }
 
   function goHome() {
+    if (recordingStateRef.current !== 'idle') {
+      Alert.alert('Source audio in progress', 'Wait for recording and transcription to finish before leaving this report.');
+      return;
+    }
     setScreen('home');
   }
 
@@ -308,23 +382,64 @@ function App(): React.JSX.Element {
     }));
   }
 
-  async function setVoiceField(key: keyof SaluteDetail) {
+  async function startSourceRecording() {
+    if (recordingStateRef.current !== 'idle') {
+      return;
+    }
+    recordingStateRef.current = 'processing';
+    setRecordingState('processing');
     const granted = await requestMicrophonePermission();
     if (!granted) {
+      recordingStateRef.current = 'idle';
+      setRecordingState('idle');
       Alert.alert('Microphone blocked', 'Microphone permission is required to use voice input.');
       return;
     }
     try {
-      suppressPinForNativeIntent();
-      const text = await FieldNode.startVoiceInput();
-      updateSalute(key, text);
+      await FieldNode.startSourceRecording(draft.report_id);
+      recordingStateRef.current = 'recording';
+      setRecordingState('recording');
     } catch (error) {
-      clearNativeIntentSuppression();
-      Alert.alert('Voice input failed', messageFrom(error));
+      recordingStateRef.current = 'idle';
+      setRecordingState('idle');
+      Alert.alert('Recording failed', messageFrom(error));
+    }
+  }
+
+  async function stopSourceRecording() {
+    if (recordingStateRef.current !== 'recording') {
+      return;
+    }
+    recordingStateRef.current = 'processing';
+    setRecordingState('processing');
+    try {
+      const result = await FieldNode.stopSourceRecording();
+      setDraft(current => ({
+        ...current,
+        source_statement: [current.source_statement.trim(), result.text.trim()].filter(Boolean).join(' '),
+        source_audio: current.source_audio.includes(result.filename)
+          ? current.source_audio
+          : [...current.source_audio, result.filename],
+      }));
+      if (!result.transcriptionSucceeded) {
+        Alert.alert(
+          'Audio saved; transcription failed',
+          result.warning || 'The original audio segment was preserved. You can type the statement manually.',
+        );
+      }
+    } catch (error) {
+      Alert.alert('Transcription failed', messageFrom(error));
+    } finally {
+      recordingStateRef.current = 'idle';
+      setRecordingState('idle');
     }
   }
 
   async function saveReport() {
+    if (recordingStateRef.current !== 'idle') {
+      Alert.alert('Source audio in progress', 'Wait for recording and transcription to finish before saving this report.');
+      return;
+    }
     if (!draft.observer.trim()) {
       Alert.alert('Observer required', 'Enter an observer name before saving.');
       return;
@@ -398,7 +513,12 @@ function App(): React.JSX.Element {
         latitude: draft.latitude,
         longitude: draft.longitude,
       });
-      setDraft(current => ({...current, photos: [...current.photos, filename]}));
+      const caption = photoCaption.trim();
+      setDraft(current => ({
+        ...current,
+        photos: [...current.photos, {filename, caption}],
+      }));
+      setPhotoCaption('');
       Alert.alert('Photo attached', `${filename} was added to this report.`);
     } catch (error) {
       clearNativeIntentSuppression();
@@ -486,7 +606,7 @@ function App(): React.JSX.Element {
             ? 'Reference'
             : screen === 'settings' || screen.startsWith('erase_')
               ? 'Settings'
-              : 'Field Node v0.6.2';
+              : 'Field Node v0.6.5';
 
   if (!pinState.unlocked) {
     return (
@@ -556,7 +676,7 @@ function App(): React.JSX.Element {
 
       {screen === 'home' ? (
         <View style={styles.home}>
-          <Text style={styles.versionText}>Field Node v0.6.2</Text>
+          <Text style={styles.versionText}>Field Node v0.6.5</Text>
           <View style={styles.tileGrid}>
             <MenuTile label="New Report" detail="Unified field report" onPress={openNewReport} styles={styles} />
             <MenuTile label="Saved Reports" detail={`View what you recorded - ${reports.length} stored`} onPress={() => setScreen('saved')} styles={styles} />
@@ -636,16 +756,66 @@ function App(): React.JSX.Element {
               </Text>
             );
           })()}
-          <Label text="Notes" styles={styles} />
+          {draft.notes ? (
+            <>
+              <Label text="Legacy Notes" styles={styles} />
+              <TextInput
+                style={[styles.input, styles.notes]}
+                value={draft.notes}
+                multiline
+                editable={false}
+                textAlignVertical="top"
+              />
+            </>
+          ) : null}
+          <Label text="Operator Notes" styles={styles} />
           <TextInput
             style={[styles.input, styles.notes]}
-            value={draft.notes}
+            value={draft.operator_notes}
             multiline
             textAlignVertical="top"
-            onChangeText={notes => setDraft(current => ({...current, notes}))}
-            placeholder="White pickup observed near checkpoint."
+            onChangeText={operator_notes => setDraft(current => ({...current, operator_notes}))}
+            placeholder="Villager approached me at CP Bravo at approximately 1000."
             placeholderTextColor={dark ? '#87919b' : '#68737d'}
           />
+          <Label text="Source Statement" styles={styles} />
+          <TextInput
+            style={[styles.input, styles.notes]}
+            value={draft.source_statement}
+            multiline
+            textAlignVertical="top"
+            onChangeText={source_statement => setDraft(current => ({...current, source_statement}))}
+            placeholder="Type or record what the source said, then review and correct the text."
+            placeholderTextColor={dark ? '#87919b' : '#68737d'}
+          />
+          <View style={styles.recordingActions}>
+            <TouchableOpacity
+              style={styles.secondaryButton}
+              onPress={startSourceRecording}
+              disabled={loading || recordingState !== 'idle'}>
+              <Text style={styles.secondaryText}>
+                {recordingState === 'recording'
+                  ? 'Recording...'
+                  : recordingState === 'processing'
+                    ? 'Processing...'
+                    : 'Start Recording'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={[styles.secondaryButton, recordingState !== 'recording' && styles.disabledButton]}
+              onPress={stopSourceRecording}
+              disabled={recordingState !== 'recording'}>
+              <Text style={styles.secondaryText}>
+                {recordingState === 'processing' ? 'Finalizing...' : 'Stop Recording'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+          {draft.source_audio.length > 0 ? (
+            <Text style={styles.audioStatus}>
+              {draft.source_audio.length} source audio segment(s) retained locally:{'\n'}
+              {draft.source_audio.join('\n')}
+            </Text>
+          ) : null}
           <TouchableOpacity
             style={styles.collapseHeader}
             onPress={() => setTacticalOpen(current => !current)}
@@ -658,34 +828,40 @@ function App(): React.JSX.Element {
               {SALUTE_FIELDS.map(field => (
                 <View key={field.key}>
                   <Label text={field.label} styles={styles} />
-                  <View style={styles.inputRow}>
-                    <TextInput
-                      style={styles.input}
-                      value={draft.salute[field.key]}
-                      onChangeText={value => updateSalute(field.key, value)}
-                      placeholder={field.placeholder}
-                      placeholderTextColor={dark ? '#87919b' : '#68737d'}
-                    />
-                    <TouchableOpacity style={styles.voiceButton} onPress={() => setVoiceField(field.key)}>
-                      <Text style={styles.voiceText}>Mic</Text>
-                    </TouchableOpacity>
-                  </View>
+                  <TextInput
+                    style={styles.input}
+                    value={draft.salute[field.key]}
+                    onChangeText={value => updateSalute(field.key, value)}
+                    placeholder={field.placeholder}
+                    placeholderTextColor={dark ? '#87919b' : '#68737d'}
+                  />
                 </View>
               ))}
             </View>
           ) : null}
           <Label text="Photo Attachment" styles={styles} />
+          <TextInput
+            style={styles.input}
+            value={photoCaption}
+            onChangeText={caption => setPhotoCaption(caption.slice(0, 160))}
+            maxLength={160}
+            placeholder="Caption for next photo"
+            placeholderTextColor={dark ? '#87919b' : '#68737d'}
+          />
           <TouchableOpacity style={styles.secondaryButton} onPress={takePhoto} disabled={loading}>
             <Text style={styles.secondaryText}>{loading ? 'Camera...' : 'Take Photo'}</Text>
           </TouchableOpacity>
-          {draft.photos.map(photo => (
-            <View style={styles.photoRow} key={photo}>
-              <Text style={styles.photoText}>{photo}</Text>
+          {draft.photos.map((photo, index) => (
+            <View style={styles.photoRow} key={`${photo.filename}-${index}`}>
+              <View style={styles.photoInfo}>
+                <Text style={styles.photoText}>{photo.filename}</Text>
+                {photo.caption ? <Text style={styles.photoCaption}>{photo.caption}</Text> : null}
+              </View>
               <TouchableOpacity
                 onPress={() =>
                   setDraft(current => ({
                     ...current,
-                    photos: current.photos.filter(item => item !== photo),
+                    photos: current.photos.filter((_, itemIndex) => itemIndex !== index),
                   }))
                 }>
                 <Text style={styles.removeText}>Remove</Text>
@@ -703,7 +879,7 @@ function App(): React.JSX.Element {
               <Text style={styles.secondaryText}>Capture GPS</Text>
             </TouchableOpacity>
           </View>
-          <BigButton label={loading ? 'Saving...' : 'Save Report'} onPress={saveReport} disabled={loading} styles={styles} />
+          <BigButton label={loading ? 'Saving...' : 'Save Report'} onPress={saveReport} disabled={loading || recordingState !== 'idle'} styles={styles} />
         </ScrollView>
       ) : null}
 
@@ -921,7 +1097,9 @@ function ReportList({
           {item.location_description ? (
             <Text style={styles.reportMeta}>Location: {item.location_description}</Text>
           ) : null}
-          <Text style={styles.reportNotes} numberOfLines={3}>{item.notes || 'No notes'}</Text>
+          <Text style={styles.reportNotes} numberOfLines={3}>
+            {item.source_statement || item.operator_notes || item.notes || 'No narrative entered'}
+          </Text>
           {actions(item)}
         </View>
       )}
@@ -1162,20 +1340,11 @@ function makeStyles(dark: boolean) {
       paddingLeft: 12,
       marginTop: 4,
     },
-    inputRow: {flexDirection: 'row', alignItems: 'center', gap: 10},
-    voiceButton: {
-      width: 58,
-      minHeight: 56,
-      borderRadius: 8,
-      borderWidth: 1,
-      borderColor: colors.border,
-      backgroundColor: colors.surfaceAlt,
-      justifyContent: 'center',
-      alignItems: 'center',
-    },
-    voiceText: {color: colors.text, fontSize: 16, fontWeight: '900'},
+    recordingActions: {gap: 8},
+    disabledButton: {opacity: 0.45},
+    audioStatus: {color: colors.muted, fontSize: 13, marginTop: 6},
     photoRow: {
-      minHeight: 48,
+      minHeight: 56,
       marginTop: 8,
       borderBottomWidth: 1,
       borderBottomColor: colors.border,
@@ -1183,7 +1352,9 @@ function makeStyles(dark: boolean) {
       alignItems: 'center',
       gap: 12,
     },
-    photoText: {flex: 1, color: colors.text, fontSize: 15},
+    photoInfo: {flex: 1, gap: 3},
+    photoText: {color: colors.text, fontSize: 15, fontWeight: '800'},
+    photoCaption: {color: colors.muted, fontSize: 14, lineHeight: 19},
     removeText: {color: colors.danger, fontSize: 15, fontWeight: '800'},
     list: {padding: 16, gap: 12},
     listHeader: {gap: 2, marginBottom: 4},

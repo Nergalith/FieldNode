@@ -64,7 +64,7 @@ function MarkdownBody({content, styles}: {content: string; styles: ReferenceStyl
         if (trimmed.startsWith('- ')) {
           return (
             <View key={`bullet-${index}`} style={styles.markdownBulletRow}>
-              <Text style={styles.markdownBullet}>•</Text>
+              <Text style={styles.markdownBullet}>{'\u2022'}</Text>
               <View style={styles.markdownBulletText}>
                 {renderInlineText(
                   trimmed.slice(2),

@@ -14,14 +14,16 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.ExifInterface
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.MediaStore
-import android.speech.RecognizerIntent
 import androidx.core.content.FileProvider
 import com.facebook.react.bridge.ActivityEventListener
 import com.facebook.react.bridge.Arguments
@@ -31,12 +33,17 @@ import com.facebook.react.bridge.ReactContextBaseJavaModule
 import com.facebook.react.bridge.ReactMethod
 import com.facebook.react.bridge.ReadableArray
 import com.facebook.react.bridge.ReadableMap
+import com.facebook.react.bridge.ReadableType
+import com.facebook.react.modules.core.DeviceEventManagerModule
 import org.json.JSONArray
 import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
 import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.OutputStream
+import java.io.RandomAccessFile
 import java.text.SimpleDateFormat
 import java.security.MessageDigest
 import java.util.Date
@@ -53,13 +60,22 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
   private var pendingCameraLatitude: Double? = null
   private var pendingCameraLongitude: Double? = null
   private var pendingCameraTimestamp: Long = 0L
-  private var voicePromise: Promise? = null
+  @Volatile private var stopRecordingRequested = false
+  private var recordingThread: Thread? = null
+  private var activeRecorder: AudioRecord? = null
+  private var stopRecordingPromise: Promise? = null
 
   init {
     context.addActivityEventListener(this)
   }
 
   override fun getName(): String = "FieldNodeNative"
+
+  @ReactMethod
+  fun addListener(eventName: String) = Unit
+
+  @ReactMethod
+  fun removeListeners(count: Int) = Unit
 
   @ReactMethod
   fun initialize(promise: Promise) {
@@ -139,34 +155,61 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
   }
 
   @ReactMethod
-  fun startVoiceInput(promise: Promise) {
-    val activity = context.currentActivity
-    if (activity == null) {
-      promise.reject("NO_ACTIVITY", "Voice input is not available right now.")
+  fun startSourceRecording(reportId: String, promise: Promise) {
+    if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+      promise.reject("MICROPHONE_PERMISSION", "Microphone permission has not been granted.")
       return
     }
-    if (voicePromise != null) {
-      promise.reject("VOICE_BUSY", "Voice input is already active.")
+    if (recordingThread != null) {
+      promise.reject("RECORDING_BUSY", "A source recording is already active.")
       return
     }
 
-    try {
-      val intent =
-          Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-            putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak now")
-            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-          }
-      if (intent.resolveActivity(context.packageManager) == null) {
-        promise.reject("NO_VOICE", "Speech recognition is not available on this device.")
-        return
-      }
-      voicePromise = promise
-      activity.startActivityForResult(intent, VOICE_INPUT_REQUEST)
-    } catch (error: Exception) {
-      voicePromise = null
-      promise.reject("VOICE_FAILED", error.message, error)
+    stopRecordingRequested = false
+    val filename = nextSourceAudioFilename(reportId)
+    val audioFile = File(sourceAudioDir(), filename)
+    recordingThread = Thread {
+      recordAndTranscribe(audioFile, promise)
+    }.apply {
+      name = "FieldNodeVoskRecorder"
+      start()
     }
+  }
+
+  @ReactMethod
+  fun stopSourceRecording(promise: Promise) {
+    if (recordingThread == null) {
+      promise.reject("NO_RECORDING", "No source recording is active.")
+      return
+    }
+    if (stopRecordingPromise != null) {
+      promise.reject("STOP_BUSY", "The recording is already stopping.")
+      return
+    }
+    stopRecordingPromise = promise
+    stopRecordingRequested = true
+    runCatching { activeRecorder?.stop() }
+  }
+
+  @ReactMethod
+  fun deleteSourceAudio(filename: String, promise: Promise) {
+    try {
+      val safeName = sanitizeFileName(filename)
+      promise.resolve(safeName.isBlank() || !File(sourceAudioDir(), safeName).exists() || File(sourceAudioDir(), safeName).delete())
+    } catch (error: Exception) {
+      promise.reject("AUDIO_DELETE_FAILED", error.message, error)
+    }
+  }
+
+  private fun nextSourceAudioFilename(reportId: String): String {
+    val prefix = "source_${sanitizeFileName(reportId)}_"
+    val next = sourceAudioDir().listFiles()
+        ?.mapNotNull { file ->
+          file.name.takeIf { it.startsWith(prefix) && it.endsWith(".wav") }
+              ?.removePrefix(prefix)?.removeSuffix(".wav")?.toIntOrNull()
+        }
+        ?.maxOrNull()?.plus(1) ?: 1
+    return "$prefix${next.toString().padStart(3, '0')}.wav"
   }
 
   private fun nextReportId(prefix: String): String {
@@ -231,6 +274,9 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
         put("type", report.getString("type") ?: "Other")
         put("source_reliability", sourceReliability)
         put("notes", report.getString("notes") ?: "")
+        put("operator_notes", stringValue(report, "operator_notes"))
+        put("source_statement", stringValue(report, "source_statement"))
+        put("source_audio", sourceAudioToJson(if (report.hasKey("source_audio") && !report.isNull("source_audio")) report.getArray("source_audio") else null))
         put("salute_json", saluteJsonFromReport(report))
         put("photos", arrayToJson(report.getArray("photos")))
       }
@@ -245,7 +291,15 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
   @ReactMethod
   fun deleteReport(reportId: String, promise: Promise) {
     try {
-      val count = dbHelper.writableDatabase.delete("reports", "report_id = ?", arrayOf(reportId))
+      val db = dbHelper.writableDatabase
+      val sourceAudio = db.rawQuery("SELECT source_audio FROM reports WHERE report_id = ? LIMIT 1", arrayOf(reportId)).use { cursor ->
+        if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0) else null
+      }
+      val count = db.delete("reports", "report_id = ?", arrayOf(reportId))
+      val audioFiles = normalizeSourceAudioJson(sourceAudio)
+      for (index in 0 until audioFiles.length()) {
+        File(sourceAudioDir(), sanitizeFileName(audioFiles.optString(index))).delete()
+      }
       promise.resolve(count >= 0)
     } catch (error: Exception) {
       promise.reject("DELETE_FAILED", error.message, error)
@@ -304,6 +358,7 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     try {
       dbHelper.writableDatabase.delete("reports", null, null)
       deleteDirectoryContents(photoDir())
+      deleteDirectoryContents(sourceAudioDir())
       deleteExportFiles()
       ensureDirectories()
       pinPrefs().edit().clear().apply()
@@ -455,19 +510,20 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
       finishCameraCapture(resultCode)
       return
     }
-    if (requestCode == VOICE_INPUT_REQUEST) {
-      finishVoiceInput(resultCode, data)
-      return
-    }
   }
 
   override fun onNewIntent(intent: Intent) = Unit
 
   private fun ensureDirectories() {
     photoDir().mkdirs()
+    sourceAudioDir().mkdirs()
   }
 
   private fun photoDir(): File = File(context.filesDir, "photos")
+
+  private fun sourceAudioDir(): File = File(context.filesDir, "source_audio")
+
+  private fun voskModelDir(): File = File(context.filesDir, "vosk/$VOSK_MODEL_NAME")
 
   private fun deleteDirectoryContents(directory: File) {
     if (!directory.exists()) {
@@ -598,22 +654,196 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     pendingCameraTimestamp = 0L
   }
 
-  private fun finishVoiceInput(resultCode: Int, data: Intent?) {
-    val promise = voicePromise ?: return
-    voicePromise = null
+  private fun recordAndTranscribe(audioFile: File, startPromise: Promise) {
+    var model: Model? = null
+    var recognizer: Recognizer? = null
+    var audio: RandomAccessFile? = null
+    var started = false
+    var pcmBytes = 0L
+    val transcript = mutableListOf<String>()
+    var transcriptionError: String? = null
+    try {
+      try {
+        ensureVoskModel()
+        model = Model(voskModelDir().absolutePath)
+        recognizer = Recognizer(model, SOURCE_SAMPLE_RATE.toFloat())
+      } catch (error: Exception) {
+        transcriptionError = error.message ?: "Offline transcription could not be initialized."
+        runCatching { recognizer?.close() }
+        runCatching { model?.close() }
+        recognizer = null
+        model = null
+      }
+      val minBuffer = AudioRecord.getMinBufferSize(
+          SOURCE_SAMPLE_RATE,
+          AudioFormat.CHANNEL_IN_MONO,
+          AudioFormat.ENCODING_PCM_16BIT
+      )
+      if (minBuffer <= 0) throw IllegalStateException("Unable to allocate an audio buffer.")
+      val bufferSize = maxOf(minBuffer, 8192)
+      val recorder = AudioRecord(
+          MediaRecorder.AudioSource.VOICE_RECOGNITION,
+          SOURCE_SAMPLE_RATE,
+          AudioFormat.CHANNEL_IN_MONO,
+          AudioFormat.ENCODING_PCM_16BIT,
+          bufferSize
+      )
+      if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+        recorder.release()
+        throw IllegalStateException("The microphone could not be initialized.")
+      }
+      activeRecorder = recorder
+      audioFile.parentFile?.mkdirs()
+      audio = RandomAccessFile(audioFile, "rw").apply {
+        setLength(0)
+        write(ByteArray(WAV_HEADER_SIZE))
+      }
+      recorder.startRecording()
+      started = true
+      startPromise.resolve(true)
 
-    if (resultCode != Activity.RESULT_OK || data == null) {
-      promise.reject("VOICE_CANCELLED", "No speech was recognized.")
+      val buffer = ByteArray(bufferSize)
+      while (!stopRecordingRequested) {
+        val count = recorder.read(buffer, 0, buffer.size)
+        if (count > 0) {
+          audio.write(buffer, 0, count)
+          pcmBytes += count
+          if (recognizer != null) {
+            try {
+              if (recognizer.acceptWaveForm(buffer, count)) {
+                recognizedText(recognizer.result).takeIf { it.isNotBlank() }?.let(transcript::add)
+              }
+            } catch (error: Exception) {
+              transcriptionError = error.message ?: "Offline transcription failed."
+              runCatching { recognizer.close() }
+              recognizer = null
+            }
+          }
+        } else if (count != AudioRecord.ERROR_INVALID_OPERATION) {
+          throw IllegalStateException("Microphone recording failed with code $count.")
+        }
+      }
+
+      writeWavHeader(audio, pcmBytes)
+      if (recognizer != null) {
+        try {
+          recognizedText(recognizer.finalResult).takeIf { it.isNotBlank() }?.let(transcript::add)
+        } catch (error: Exception) {
+          transcriptionError = error.message ?: "Offline transcription could not be finalized."
+        }
+      }
+      stopRecordingPromise?.resolve(recordingResult(audioFile, transcript, transcriptionError))
+    } catch (error: Exception) {
+      if (!started) {
+        audioFile.delete()
+        startPromise.reject("VOSK_START_FAILED", "Offline transcription could not start: ${error.message}", error)
+      } else {
+        val audioPreserved = pcmBytes > 0 && runCatching {
+          audio?.let { writeWavHeader(it, pcmBytes) }
+          true
+        }.getOrDefault(false)
+        if (!audioPreserved) audioFile.delete()
+        val message = "Recording stopped unexpectedly: ${error.message ?: "audio capture failed."}"
+        val pendingStop = stopRecordingPromise
+        if (pendingStop != null && audioPreserved) {
+          pendingStop.resolve(recordingResult(audioFile, transcript, message))
+        } else if (pendingStop != null) {
+          pendingStop.reject("SOURCE_RECORDING_FAILED", message, error)
+        } else {
+          emitRecordingFailure(message, if (audioPreserved) audioFile.name else null, audioPreserved)
+        }
+      }
+    } finally {
+      runCatching { activeRecorder?.stop() }
+      runCatching { activeRecorder?.release() }
+      activeRecorder = null
+      runCatching { audio?.close() }
+      runCatching { recognizer?.close() }
+      runCatching { model?.close() }
+      stopRecordingPromise = null
+      recordingThread = null
+      stopRecordingRequested = false
+    }
+  }
+
+  private fun recordingResult(
+      audioFile: File,
+      transcript: List<String>,
+      warning: String?
+  ) = Arguments.createMap().apply {
+    putString("text", transcript.joinToString(" ").trim())
+    putString("filename", audioFile.name)
+    putBoolean("transcriptionSucceeded", warning == null)
+    putString("warning", warning ?: "")
+  }
+
+  private fun emitRecordingFailure(message: String, filename: String?, audioPreserved: Boolean) {
+    val event = Arguments.createMap().apply {
+      putString("message", message)
+      if (filename == null) putNull("filename") else putString("filename", filename)
+      putBoolean("audioPreserved", audioPreserved)
+    }
+    context.getJSModule(DeviceEventManagerModule.RCTDeviceEventEmitter::class.java)
+        .emit("FieldNodeSourceRecordingFailed", event)
+  }
+
+  private fun recognizedText(resultJson: String): String {
+    return runCatching { JSONObject(resultJson).optString("text", "") }.getOrDefault("").trim()
+  }
+
+  private fun writeWavHeader(file: RandomAccessFile, pcmBytes: Long) {
+    val totalLength = pcmBytes + 36
+    val byteRate = SOURCE_SAMPLE_RATE * 2
+    file.seek(0)
+    file.writeBytes("RIFF")
+    writeLittleEndianInt(file, totalLength.toInt())
+    file.writeBytes("WAVEfmt ")
+    writeLittleEndianInt(file, 16)
+    writeLittleEndianShort(file, 1)
+    writeLittleEndianShort(file, 1)
+    writeLittleEndianInt(file, SOURCE_SAMPLE_RATE)
+    writeLittleEndianInt(file, byteRate)
+    writeLittleEndianShort(file, 2)
+    writeLittleEndianShort(file, 16)
+    file.writeBytes("data")
+    writeLittleEndianInt(file, pcmBytes.toInt())
+  }
+
+  private fun writeLittleEndianInt(file: RandomAccessFile, value: Int) {
+    file.write(byteArrayOf(value.toByte(), (value shr 8).toByte(), (value shr 16).toByte(), (value shr 24).toByte()))
+  }
+
+  private fun writeLittleEndianShort(file: RandomAccessFile, value: Int) {
+    file.write(byteArrayOf(value.toByte(), (value shr 8).toByte()))
+  }
+
+  private fun ensureVoskModel() {
+    val destination = voskModelDir()
+    val marker = File(destination, ".complete")
+    if (marker.exists()) return
+    if (destination.exists()) deleteDirectoryContents(destination)
+    destination.mkdirs()
+    copyAssetDirectory(VOSK_ASSET_MODEL, destination)
+    marker.writeText(VOSK_MODEL_NAME)
+  }
+
+  private fun copyAssetDirectory(assetPath: String, destination: File) {
+    val children = context.assets.list(assetPath) ?: emptyArray()
+    if (children.isEmpty()) {
+      context.assets.open(assetPath).use { input -> destination.outputStream().use(input::copyTo) }
       return
     }
-
-    val matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
-    val text = matches?.firstOrNull()?.trim()
-    if (text.isNullOrBlank()) {
-      promise.reject("VOICE_EMPTY", "No speech was recognized.")
-      return
+    destination.mkdirs()
+    children.forEach { child ->
+      val childAsset = "$assetPath/$child"
+      val childDestination = File(destination, child)
+      val grandchildren = context.assets.list(childAsset) ?: emptyArray()
+      if (grandchildren.isEmpty()) {
+        context.assets.open(childAsset).use { input -> childDestination.outputStream().use(input::copyTo) }
+      } else {
+        copyAssetDirectory(childAsset, childDestination)
+      }
     }
-    promise.resolve(text)
   }
 
   private fun writePhotoMetadata(photoFile: File, timestamp: Long, latitude: Double?, longitude: Double?) {
@@ -711,14 +941,17 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
   private fun writeZip(reportId: String, report: JSONObject, output: OutputStream): Int {
     val folderName = sanitizeZipPath(reportId)
     val folderPrefix = "$folderName/"
-    var photoCount = 0
     val exportReport = enrichReportForExport(report)
+    val attachments = inspectExportAttachments(exportReport)
+    if (attachments.missingFiles.length() > 0) {
+      exportReport.put("export_warnings", attachments.missingFiles)
+    }
 
     ZipOutputStream(BufferedOutputStream(output)).use { zip ->
       zip.setMethod(ZipOutputStream.DEFLATED)
 
       zip.putNextEntry(ZipEntry("manifest.json"))
-      zip.write(exportManifest(exportReport).toString(2).toByteArray(Charsets.UTF_8))
+      zip.write(exportManifest(exportReport, attachments).toString(2).toByteArray(Charsets.UTF_8))
       zip.closeEntry()
 
       zip.putNextEntry(ZipEntry("$folderPrefix"))
@@ -728,24 +961,55 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
       zip.write(exportReport.toString(2).toByteArray(Charsets.UTF_8))
       zip.closeEntry()
 
-      val photos = exportReport.optJSONArray("photos") ?: JSONArray()
-      for (index in 0 until photos.length()) {
-        val photoName = sanitizeFileName(photos.optString(index, ""))
-        if (photoName.isBlank()) {
-          continue
-        }
-        val source = File(photoDir(), photoName)
-        if (!source.exists() || !source.isFile) {
-          continue
-        }
+      zip.putNextEntry(ZipEntry("${folderPrefix}report.txt"))
+      zip.write(humanReadableReport(exportReport, attachments).toByteArray(Charsets.UTF_8))
+      zip.closeEntry()
+
+      attachments.photos.forEach { (photoName, source) ->
         zip.putNextEntry(ZipEntry("$folderPrefix$photoName"))
         FileInputStream(source).use { input -> input.copyTo(zip) }
         zip.closeEntry()
-        photoCount += 1
+      }
+
+      attachments.sourceAudio.forEach { (audioName, source) ->
+        zip.putNextEntry(ZipEntry("${folderPrefix}source_audio/$audioName"))
+        FileInputStream(source).use { input -> input.copyTo(zip) }
+        zip.closeEntry()
       }
     }
 
-    return photoCount
+    return attachments.photos.size
+  }
+
+  private data class ExportAttachments(
+      val photos: List<Pair<String, File>>,
+      val sourceAudio: List<Pair<String, File>>,
+      val missingFiles: JSONArray
+  )
+
+  private fun inspectExportAttachments(report: JSONObject): ExportAttachments {
+    val includedPhotos = mutableListOf<Pair<String, File>>()
+    val includedAudio = mutableListOf<Pair<String, File>>()
+    val missing = JSONArray()
+
+    val photos = report.optJSONArray("photos") ?: JSONArray()
+    for (index in 0 until photos.length()) {
+      val name = sanitizeFileName(photoFileName(photos.opt(index)))
+      if (name.isBlank()) continue
+      val file = File(photoDir(), name)
+      if (file.exists() && file.isFile) includedPhotos.add(name to file)
+      else missing.put("Missing photo not included: $name")
+    }
+
+    val sourceAudio = report.optJSONArray("source_audio") ?: JSONArray()
+    for (index in 0 until sourceAudio.length()) {
+      val name = sanitizeFileName(sourceAudio.optString(index, ""))
+      if (name.isBlank()) continue
+      val file = File(sourceAudioDir(), name)
+      if (file.exists() && file.isFile) includedAudio.add(name to file)
+      else missing.put("Missing source audio not included: $name")
+    }
+    return ExportAttachments(includedPhotos, includedAudio, missing)
   }
 
   private fun enrichReportForExport(report: JSONObject): JSONObject {
@@ -753,8 +1017,10 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     val legacySalute = isSaluteReport(copy)
     val format = if (legacySalute) "SALUTE" else "FIELD_NODE"
     copy.put("report_format", format)
-    copy.put("schema_version", if (legacySalute) 1 else 2)
+    copy.put("schema_version", if (legacySalute) 1 else 4)
     copy.put("app_version", APP_VERSION)
+    copy.put("photos", normalizePhotoJsonArray(copy.optJSONArray("photos")))
+    copy.put("source_audio", normalizeSourceAudioJson(copy.opt("source_audio")))
     if (legacySalute) {
       copy.put("salute", saluteObject(copy.optString("notes", "")))
     } else if (!copy.has("salute")) {
@@ -763,13 +1029,87 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     return copy
   }
 
-  private fun exportManifest(report: JSONObject): JSONObject {
+  private fun humanReadableReport(report: JSONObject, attachments: ExportAttachments): String {
+    val output = StringBuilder()
+    fun section(title: String, value: String) {
+      output.append(title).append(":\n")
+      output.append(value.ifBlank { "Not provided" }).append("\n\n")
+    }
+
+    output.append("FIELD NODE REPORT\n")
+    output.append("Report ID: ").append(report.optString("report_id")).append('\n')
+    output.append("Observer: ").append(report.optString("observer")).append('\n')
+    output.append("Date/Time: ").append(report.optString("timestamp")).append('\n')
+    output.append("Report Type: ").append(report.optString("type")).append('\n')
+    output.append("Source Reliability: ").append(report.optString("source_reliability", "F")).append('\n')
+    output.append("Location Description: ").append(report.optString("location_description")).append('\n')
+    if (!report.isNull("latitude") && !report.isNull("longitude")) {
+      output.append("Coordinates: ").append(report.optDouble("latitude")).append(", ").append(report.optDouble("longitude")).append('\n')
+    }
+    output.append('\n')
+
+    section("OPERATOR NOTES", report.optString("operator_notes", ""))
+    section("SOURCE STATEMENT", report.optString("source_statement", ""))
+    if (report.optString("notes", "").isNotBlank()) section("LEGACY NOTES", report.optString("notes"))
+
+    report.optJSONObject("salute")?.let { salute ->
+      output.append("SALUTE:\n")
+      listOf(
+          "Size" to "size",
+          "Activity" to "activity",
+          "Location" to "location",
+          "Unit" to "unit",
+          "Time" to "time_observed",
+          "Equipment" to "equipment"
+      ).forEach { (label, key) ->
+        val value = salute.optString(key, salute.optString(label, ""))
+        output.append(label).append(": ").append(value.ifBlank { "Not provided" }).append('\n')
+      }
+      output.append('\n')
+    }
+
+    output.append("PHOTOS:\n")
     val photos = report.optJSONArray("photos") ?: JSONArray()
+    if (photos.length() == 0) {
+      output.append("None\n")
+    } else {
+      for (index in 0 until photos.length()) {
+        val photo = photos.optJSONObject(index) ?: continue
+        val photoName = photo.optString("filename")
+        output.append(index + 1).append(". ").append(photoName)
+        val caption = photo.optString("caption")
+        if (caption.isNotBlank()) output.append(" — ").append(caption)
+        if (attachments.photos.none { it.first == sanitizeFileName(photoName) }) {
+          output.append(" [MISSING - NOT INCLUDED]")
+        }
+        output.append('\n')
+      }
+    }
+    output.append("\nSOURCE AUDIO:\n")
+    val sourceAudio = report.optJSONArray("source_audio") ?: JSONArray()
+    if (sourceAudio.length() == 0) {
+      output.append("None\n")
+    } else {
+      for (index in 0 until sourceAudio.length()) {
+        val audioName = sourceAudio.optString(index)
+        output.append(index + 1).append(". source_audio/").append(audioName)
+        if (attachments.sourceAudio.none { it.first == sanitizeFileName(audioName) }) {
+          output.append(" [MISSING - NOT INCLUDED]")
+        }
+        output.append('\n')
+      }
+    }
+    return output.toString()
+  }
+
+  private fun exportManifest(report: JSONObject, attachments: ExportAttachments): JSONObject {
     return JSONObject().apply {
       put("report_id", report.optString("report_id"))
       put("timestamp", report.optString("timestamp"))
       put("format", report.optString("report_format"))
-      put("photo_count", photos.length())
+      put("photo_count", attachments.photos.size)
+      put("source_audio_count", attachments.sourceAudio.size)
+      if (attachments.missingFiles.length() > 0) put("export_warnings", attachments.missingFiles)
     }
   }
 
@@ -859,6 +1199,10 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     putString("type", cursor.getString(cursor.getColumnIndexOrThrow("type")))
     putString("source_reliability", cursor.getString(cursor.getColumnIndexOrThrow("source_reliability")))
     putString("notes", cursor.getString(cursor.getColumnIndexOrThrow("notes")))
+    putString("operator_notes", cursor.getString(cursor.getColumnIndexOrThrow("operator_notes")))
+    putString("source_statement", cursor.getString(cursor.getColumnIndexOrThrow("source_statement")))
+    val audioColumn = cursor.getColumnIndexOrThrow("source_audio")
+    putArray("source_audio", sourceAudioToWritableArray(if (cursor.isNull(audioColumn)) null else cursor.getString(audioColumn)))
     putMap("salute", saluteMapFromJson(cursor.getString(cursor.getColumnIndexOrThrow("salute_json"))))
     putArray("photos", jsonToArray(cursor.getString(cursor.getColumnIndexOrThrow("photos"))))
   }
@@ -880,6 +1224,10 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
       put("type", cursor.getString(cursor.getColumnIndexOrThrow("type")))
       put("source_reliability", cursor.getString(cursor.getColumnIndexOrThrow("source_reliability")))
       put("notes", cursor.getString(cursor.getColumnIndexOrThrow("notes")))
+      put("operator_notes", cursor.getString(cursor.getColumnIndexOrThrow("operator_notes")))
+      put("source_statement", cursor.getString(cursor.getColumnIndexOrThrow("source_statement")))
+      val audioColumn = cursor.getColumnIndexOrThrow("source_audio")
+      put("source_audio", normalizeSourceAudioJson(if (cursor.isNull(audioColumn)) null else cursor.getString(audioColumn)))
       val saluteJson = cursor.getString(cursor.getColumnIndexOrThrow("salute_json"))
       if (hasSaluteContent(saluteJson)) {
         put("salute", saluteObjectFromJson(saluteJson))
@@ -903,6 +1251,9 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     putString("type", values.getAsString("type"))
     putString("source_reliability", values.getAsString("source_reliability") ?: "F")
     putString("notes", values.getAsString("notes"))
+    putString("operator_notes", values.getAsString("operator_notes") ?: "")
+    putString("source_statement", values.getAsString("source_statement") ?: "")
+    putArray("source_audio", sourceAudioToWritableArray(values.getAsString("source_audio")))
     putMap("salute", saluteMapFromJson(values.getAsString("salute_json")))
     putArray("photos", jsonToArray(values.getAsString("photos")))
   }
@@ -911,7 +1262,19 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     val json = JSONArray()
     if (array != null) {
       for (index in 0 until array.size()) {
-        json.put(array.getString(index))
+        when (array.getType(index)) {
+          ReadableType.String -> json.put(photoJsonObject(array.getString(index) ?: "", ""))
+          ReadableType.Map -> {
+            val photo = array.getMap(index) ?: continue
+            json.put(
+                photoJsonObject(
+                    stringValue(photo, "filename"),
+                    stringValue(photo, "caption")
+                )
+            )
+          }
+          else -> Unit
+        }
       }
     }
     return json.toString()
@@ -964,10 +1327,95 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
     return if (map.hasKey(key) && !map.isNull(key)) map.getString(key) ?: "" else ""
   }
 
+  private fun nullableString(map: ReadableMap, key: String): String? {
+    return if (map.hasKey(key) && !map.isNull(key)) map.getString(key) else null
+  }
+
+  private fun sourceAudioToJson(array: ReadableArray?): String {
+    val json = JSONArray()
+    if (array != null) {
+      for (index in 0 until array.size()) {
+        if (array.getType(index) == ReadableType.String) {
+          sanitizeFileName(array.getString(index) ?: "").takeIf { it.isNotBlank() }?.let(json::put)
+        }
+      }
+    }
+    return json.toString()
+  }
+
+  private fun normalizeSourceAudioJson(value: Any?): JSONArray {
+    val normalized = JSONArray()
+    when (value) {
+      is JSONArray -> {
+        for (index in 0 until value.length()) {
+          sanitizeFileName(value.optString(index, "")).takeIf { it.isNotBlank() }?.let(normalized::put)
+        }
+      }
+      is String -> {
+        val trimmed = value.trim()
+        if (trimmed.startsWith("[")) {
+          runCatching { JSONArray(trimmed) }.getOrNull()?.let { return normalizeSourceAudioJson(it) }
+        } else {
+          sanitizeFileName(trimmed).takeIf { it.isNotBlank() }?.let(normalized::put)
+        }
+      }
+    }
+    return normalized
+  }
+
+  private fun sourceAudioToWritableArray(value: String?) = Arguments.createArray().apply {
+    val json = normalizeSourceAudioJson(value)
+    for (index in 0 until json.length()) pushString(json.optString(index))
+  }
+
   private fun jsonToArray(value: String?) = Arguments.createArray().apply {
-    val json = JSONArray(value ?: "[]")
+    val json = normalizePhotoJsonArray(JSONArray(value ?: "[]"))
     for (index in 0 until json.length()) {
-      pushString(json.getString(index))
+      val photo = json.optJSONObject(index) ?: continue
+      pushMap(
+          Arguments.createMap().apply {
+            putString("filename", photo.optString("filename", ""))
+            putString("caption", photo.optString("caption", ""))
+          }
+      )
+    }
+  }
+
+  private fun normalizePhotoJsonArray(value: JSONArray?): JSONArray {
+    val normalized = JSONArray()
+    val photos = value ?: return normalized
+    for (index in 0 until photos.length()) {
+      val item = photos.opt(index)
+      val photo =
+          when (item) {
+            is JSONObject -> {
+              photoJsonObject(
+                  item.optString("filename", ""),
+                  item.optString("caption", "")
+              )
+            }
+            is String -> photoJsonObject(item, "")
+            else -> photoJsonObject("", "")
+          }
+      if (photo.optString("filename").isNotBlank()) {
+        normalized.put(photo)
+      }
+    }
+    return normalized
+  }
+
+  private fun photoJsonObject(filename: String, caption: String): JSONObject {
+    return JSONObject().apply {
+      put("filename", filename)
+      put("caption", caption)
+    }
+  }
+
+  private fun photoFileName(value: Any?): String {
+    return when (value) {
+      is JSONObject -> value.optString("filename", "")
+      is String -> value
+      else -> ""
     }
   }
 
@@ -1003,17 +1451,20 @@ class FieldNodeModule(private val context: ReactApplicationContext) :
 
   companion object {
     private const val CAMERA_CAPTURE_REQUEST = 4202
-    private const val VOICE_INPUT_REQUEST = 4203
+    private const val SOURCE_SAMPLE_RATE = 16_000
+    private const val WAV_HEADER_SIZE = 44
+    private const val VOSK_MODEL_NAME = "vosk-model-small-en-us-0.15"
+    private const val VOSK_ASSET_MODEL = "model-en-us"
     private const val LIVE_LOCATION_TIMEOUT_MS = 10_000L
     private const val LAST_KNOWN_LOCATION_MAX_AGE_MS = 5 * 60 * 1_000L
     private const val PIN_HASH_KEY = "pin_hash_sha256"
     private const val THEME_MODE_KEY = "theme_mode"
-    private const val APP_VERSION = "0.6.2"
+    private const val APP_VERSION = "0.6.5"
   }
 }
 
 private class FieldNodeDatabase(context: ReactApplicationContext) :
-    SQLiteOpenHelper(context, "nergalith_field_node.db", null, 3) {
+    SQLiteOpenHelper(context, "nergalith_field_node.db", null, 4) {
   override fun onCreate(db: SQLiteDatabase) {
     db.execSQL(
         """
@@ -1027,6 +1478,9 @@ private class FieldNodeDatabase(context: ReactApplicationContext) :
           type TEXT NOT NULL,
           source_reliability TEXT NOT NULL DEFAULT 'F',
           notes TEXT NOT NULL,
+          operator_notes TEXT NOT NULL DEFAULT '',
+          source_statement TEXT NOT NULL DEFAULT '',
+          source_audio TEXT,
           salute_json TEXT NOT NULL DEFAULT '{}',
           photos TEXT NOT NULL
         )
@@ -1042,6 +1496,11 @@ private class FieldNodeDatabase(context: ReactApplicationContext) :
       db.execSQL("ALTER TABLE reports ADD COLUMN location_description TEXT NOT NULL DEFAULT ''")
       db.execSQL("ALTER TABLE reports ADD COLUMN salute_json TEXT NOT NULL DEFAULT '{}'")
       migrateLegacyDrafts(db)
+    }
+    if (oldVersion < 4) {
+      db.execSQL("ALTER TABLE reports ADD COLUMN operator_notes TEXT NOT NULL DEFAULT ''")
+      db.execSQL("ALTER TABLE reports ADD COLUMN source_statement TEXT NOT NULL DEFAULT ''")
+      db.execSQL("ALTER TABLE reports ADD COLUMN source_audio TEXT")
     }
   }
 

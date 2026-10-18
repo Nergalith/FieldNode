@@ -21,9 +21,6 @@ The materials deliberately avoid borrowing tactical doctrine or formats from any
 5. **05_Field_Node_Quickstart.md**  
    Four-step quick start for using the Field Node app: open, new report, fill fields, save/export. Includes practical tips for daily field use.
 
-6. **06_Wayfinder_Observation_and_Reporting_Guide.md**  
-   Principles for high-quality observation and reporting (what makes reports useful vs. much less useful). Describes what checkpoint/patrol users should focus on documenting. Written so it can serve as guidance for Wayfinder once the tool exists, or be used immediately with Field Node.
-
 ## How These Fit Together in the App
 
 - The app should include easy access to this reference library (or key excerpts) from the help menu or while filling a report.
@@ -31,7 +28,6 @@ The materials deliberately avoid borrowing tactical doctrine or formats from any
 - The Reliability scale appears as a selector or optional field in both report types.
 - The Observation Prompts can be shown as a "What to watch for" helper screen or tip cards.
 - Quickstarts are onboarding / refresher content.
-- Wayfinder guidance can live in the reference section now and later be integrated into the Wayfinder tool's prompts and workflows.
 
 ## Design Notes for Integration
 

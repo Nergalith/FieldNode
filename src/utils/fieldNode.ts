@@ -11,6 +11,11 @@ export type SaluteDetail = {
   equipment: string;
 };
 
+export type PhotoAttachment = {
+  filename: string;
+  caption: string;
+};
+
 export type FieldReport = {
   report_id: string;
   observer: string;
@@ -21,7 +26,10 @@ export type FieldReport = {
   type: ReportType;
   source_reliability: string;
   notes: string;
-  photos: string[];
+  operator_notes: string;
+  source_statement: string;
+  source_audio: string[];
+  photos: PhotoAttachment[];
   salute: SaluteDetail;
 };
 
@@ -52,7 +60,14 @@ export const FieldNode = NativeModules.FieldNodeNative as {
   eraseAllData(): Promise<boolean>;
   captureLocation(): Promise<{latitude: number; longitude: number}>;
   takePhoto(options: {latitude: number | null; longitude: number | null}): Promise<string>;
-  startVoiceInput(): Promise<string>;
+  startSourceRecording(reportId: string): Promise<boolean>;
+  stopSourceRecording(): Promise<{
+    text: string;
+    filename: string;
+    transcriptionSucceeded: boolean;
+    warning: string;
+  }>;
+  deleteSourceAudio(filename: string): Promise<boolean>;
   exportReport(reportId: string): Promise<ExportResult>;
   shareExport(uri: string, filename: string): Promise<boolean>;
   openExportsFolder(): Promise<boolean>;
